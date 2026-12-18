@@ -25,8 +25,10 @@
     const ictMidnight = key => Date.parse(key + 'T00:00:00Z') - ICT_OFFSET_MS;
 
     let thresholds = { yellow: 2, red: 4 };
-    const classify = dev => !isNum(dev) ? 'none' : Math.abs(dev) > thresholds.red ? 'crit' : Math.abs(dev) > thresholds.yellow ? 'warn' : 'ok';
-    const statusLabel = s => ({ crit: `Over ${thresholds.red}%`, warn: `Over ${thresholds.yellow}%`, ok: `Within ${thresholds.yellow}%`, none: 'No data' }[s]);
+    // A pair can have its own thresholds (THBK: 0.5% / 1%); otherwise the defaults.
+    const thFor = pair => (pair && pair.thresholds) || thresholds;
+    const classify = (dev, th = thresholds) => !isNum(dev) ? 'none' : Math.abs(dev) > th.red ? 'crit' : Math.abs(dev) > th.yellow ? 'warn' : 'ok';
+    const statusLabel = (s, th = thresholds) => ({ crit: `Over ${th.red}%`, warn: `Over ${th.yellow}%`, ok: `Within ${th.yellow}%`, none: 'No data' }[s]);
 
     // What each mode plots.
     const VIEW = {
@@ -40,7 +42,7 @@
         deviation: {
             value: p => p.dev,
             fmt: fmtPct,
-            sub: pair => `vs ${pair.currency} Bank Rate`,
+            sub: pair => pair.peg ? 'vs 1:1 peg' : `vs ${pair.currency} Bank Rate`,
             empty: hasPoints => hasPoints ? 'No Bank Rate for this range yet' : 'No captures in this range yet',
             label: 'deviation history',
         },
@@ -209,22 +211,23 @@
             return { latest, extra: null, last };
         }
         // deviation: latest value + status, then range and how often it went over each threshold
+        const th = thFor(pair);
         latest.appendChild(div('value', last ? fmtPct(last.dev) : '–'));
         const row = div('status-row');
         if (last) {
             const pill = document.createElement('span');
-            pill.className = `pill ${classify(last.dev)}`;
-            pill.textContent = statusLabel(classify(last.dev));
+            pill.className = `pill ${classify(last.dev, th)}`;
+            pill.textContent = statusLabel(classify(last.dev, th), th);
             row.appendChild(pill);
         }
         latest.appendChild(row);
         let extra = null;
         if (valued.length) {
             const devs = valued.map(p => p.dev);
-            const over2 = valued.filter(p => classify(p.dev) !== 'ok').length;
-            const over4 = valued.filter(p => classify(p.dev) === 'crit').length;
+            const over2 = valued.filter(p => classify(p.dev, th) !== 'ok').length;
+            const over4 = valued.filter(p => classify(p.dev, th) === 'crit').length;
             extra = div('meta-line',
-                `Range ${fmtPct(Math.min(...devs))} to ${fmtPct(Math.max(...devs))} · over ${thresholds.yellow}%: ${over2} of ${valued.length} · over ${thresholds.red}%: ${over4}`);
+                `Range ${fmtPct(Math.min(...devs))} to ${fmtPct(Math.max(...devs))} · over ${th.yellow}%: ${over2} of ${valued.length} · over ${th.red}%: ${over4}`);
         }
         return { latest, extra, last };
     }
@@ -254,11 +257,12 @@
             chart.setAttribute('aria-label', `THBT / ${p.symbol} ${VIEW.label}, ${points.length} captures${last ? `, latest ${VIEW.fmt(VIEW.value(last))}` : ''}. Use the left and right arrow keys to read values.`);
             card.appendChild(chart);
             host.appendChild(card);
-            drawChart(chart, points);
+            drawChart(chart, points, p);
         });
     }
 
-    function drawChart(box, points) {
+    function drawChart(box, points, pair) {
+        const th = thFor(pair);
         box.textContent = '';
         const valued = points.filter(p => isNum(VIEW.value(p)));
         if (!valued.length) {
@@ -272,8 +276,9 @@
         let lo = Math.min(...vals), hi = Math.max(...vals);
         if (MODE === 'deviation') {
             // Always show zero and the yellow band so the thresholds give the line context.
-            lo = Math.min(lo, -thresholds.yellow - 0.5);
-            hi = Math.max(hi, thresholds.yellow + 0.5);
+            const pad = Math.min(0.5, th.yellow);
+            lo = Math.min(lo, -th.yellow - pad);
+            hi = Math.max(hi, th.yellow + pad);
         }
         const yt = niceTicks(lo, hi, 4);
         const t0 = points[0].t, t1 = points[points.length - 1].t;
@@ -282,7 +287,7 @@
 
         const svg = el('svg', { viewBox: `0 0 ${W} ${H}`, 'aria-hidden': 'true' }, box);
         const decimals = MODE === 'deviation'
-            ? (yt.step >= 1 ? 0 : 1)
+            ? (yt.step >= 1 ? 0 : yt.step >= 0.1 ? 1 : 2)
             : Math.max(2, Math.min(4, -Math.floor(Math.log10(yt.step)) + 1));
         yt.ticks.forEach(v => {
             el('line', { x1: m.left, x2: W - m.right, y1: y(v), y2: y(v), stroke: 'var(--grid)', 'stroke-width': 1 }, svg);
@@ -293,7 +298,7 @@
         if (MODE === 'deviation') {
             // Zero line, then dashed threshold lines in the status colours, labelled at the right.
             el('line', { x1: m.left, x2: W - m.right, y1: y(0), y2: y(0), stroke: 'var(--axis-ink)', 'stroke-width': 1 }, svg);
-            [[thresholds.yellow, 'var(--warn-dot)'], [thresholds.red, 'var(--crit-dot)']].forEach(([t, color]) => {
+            [[th.yellow, 'var(--warn-dot)'], [th.red, 'var(--crit-dot)']].forEach(([t, color]) => {
                 [t, -t].forEach(v => {
                     if (v < yt.lo || v > yt.hi) return;
                     el('line', { x1: m.left, x2: W - m.right, y1: y(v), y2: y(v), stroke: color, 'stroke-width': 1.5, 'stroke-dasharray': '5 4' }, svg);
@@ -352,12 +357,13 @@
             const key = document.createElement('span'); key.className = 'key';
             const val = document.createElement('span');
             val.textContent = isNum(v) ? VIEW.fmt(v) : (p.price === null ? 'No trades yet' : 'No Bank Rate yet');
+            const ref = pair && pair.peg ? 'Peg' : 'Bank Rate';
             tv.append(key, val);
             tip.append(tv, div('tt', fmtFull(p.t)));
             if (MODE === 'deviation') {
                 if (isNum(p.price)) tip.appendChild(div('ta', `Uniswap ${fmtPrice(p.price)}`));
-                if (isNum(p.bank)) tip.appendChild(div('ta', `Bank Rate ${fmtPrice(p.bank)} (${fmtBankDate(p.bankDate)})`));
-                if (isNum(p.dev)) tip.appendChild(div('ta', statusLabel(classify(p.dev))));
+                if (isNum(p.bank)) tip.appendChild(div('ta', p.bankDate ? `${ref} ${fmtPrice(p.bank)} (${fmtBankDate(p.bankDate)})` : `${ref} ${fmtPrice(p.bank)}`));
+                if (isNum(p.dev)) tip.appendChild(div('ta', statusLabel(classify(p.dev, th), th)));
             } else if (p.asOf) {
                 tip.appendChild(div('ta', `Last trade ${fmtDayTime(p.asOf)}`));
             }
@@ -429,7 +435,7 @@
                 const td = document.createElement('td');
                 td.className = 'num';
                 if (!isNum(v)) td.classList.add('gap');
-                else if (MODE === 'deviation' && classify(v) !== 'ok') td.classList.add(classify(v));
+                else if (MODE === 'deviation' && classify(v, thFor(p)) !== 'ok') td.classList.add(classify(v, thFor(p)));
                 td.textContent = isNum(v) ? VIEW.fmt(v) : '–';
                 tr.appendChild(td);
             });

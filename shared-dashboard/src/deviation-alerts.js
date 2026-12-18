@@ -1,5 +1,6 @@
 // Deviation alerts: every 15 minutes (cron), compare each pair's live Uniswap price with the
-// Bank Rate and alert when a pair's status changes:
+// Bank Rate (or its fixed peg, for THBK) and alert when a pair's status changes. The 2% / 4%
+// below are the defaults; a pair can have its own thresholds (THBK: 0.5% / 1%, 0.05 pp margin):
 //   - goes over 2%            -> "now over 2%"
 //   - goes over 4%            -> "now over 4%"
 //   - comes back within 2%    -> "back within 2%"
@@ -16,6 +17,7 @@ const STATE_KEY = 'deviation-alert-state';
 export const RECOVERY_MARGIN = 0.2;   // percentage points
 
 // 0 = within the yellow threshold, 1 = over yellow (2%), 2 = over red (4%).
+// `th` = { yellow, red, margin }; margin defaults to RECOVERY_MARGIN.
 export function levelOf(absDev, th) {
   return absDev > th.red ? 2 : absDev > th.yellow ? 1 : 0;
 }
@@ -24,7 +26,8 @@ export function levelOf(absDev, th) {
 export function nextLevel(prev, absDev, th) {
   const raw = levelOf(absDev, th);
   if (raw >= prev) return raw;
-  const easedTo = absDev > th.red - RECOVERY_MARGIN ? 2 : absDev > th.yellow - RECOVERY_MARGIN ? 1 : 0;
+  const margin = th.margin ?? RECOVERY_MARGIN;
+  const easedTo = absDev > th.red - margin ? 2 : absDev > th.yellow - margin ? 1 : 0;
   return Math.min(prev, Math.max(raw, easedTo));
 }
 
@@ -38,7 +41,8 @@ async function saveState(env, state) {
   await env.RATES_CACHE.put(STATE_KEY, JSON.stringify(state));
 }
 
-// rows: [{ symbol, poolRate, bankRate, deviation }] from the live rates.
+// rows: [{ symbol, poolRate, bankRate, deviation, thresholds? }] from the live rates. A row's own
+// thresholds win over `th`.
 // Returns { state, changes: [{ symbol, from, to, row }] } without side effects.
 export function evaluate(prevState, rows, th, now) {
   const state = { ...prevState };
@@ -46,7 +50,7 @@ export function evaluate(prevState, rows, th, now) {
   rows.forEach(r => {
     if (r.deviation === null || r.deviation === undefined || !isFinite(r.deviation)) return;   // no price or no Bank Rate
     const prev = prevState[r.symbol] ? prevState[r.symbol].level : 0;
-    const next = nextLevel(prev, Math.abs(r.deviation), th);
+    const next = nextLevel(prev, Math.abs(r.deviation), r.thresholds || th);
     if (next === prev) return;
     state[r.symbol] = { level: next, since: now, deviation: r.deviation };
     const alerts = next > prev || next === 0;     // up a level, or fully back in range
@@ -72,9 +76,12 @@ export async function runDeviationCheck(env, ctxShared, now = Date.now()) {
     return { changes: changes.length, alerted: [] };
   }
 
-  const note = c => c.to === 2 ? `now over ${th.red}%` : c.to === 1 ? `now over ${th.yellow}%` : `back within ${th.yellow}%`;
+  const note = c => {
+    const t = c.row.thresholds || th;
+    return c.to === 2 ? `now over ${t.red}%` : c.to === 1 ? `now over ${t.yellow}%` : `back within ${t.yellow}%`;
+  };
   const items = toAlert.map(c => ({
-    symbol: c.symbol, price: c.row.poolRate, bankRate: c.row.bankRate, deviation: c.row.deviation, note: note(c),
+    symbol: c.symbol, price: c.row.poolRate, bankRate: c.row.bankRate, deviation: c.row.deviation, note: note(c), peg: !!c.row.peg,
   }));
   const anyOver = toAlert.some(c => c.to > 0);
   const title = toAlert.length === 1

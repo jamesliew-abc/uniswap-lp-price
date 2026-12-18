@@ -26,6 +26,32 @@ const LAZY_BACKFILL_MIN_AGE_MS = 30 * 60 * 1000;       // newest marks are left 
 const TABLE = 'thbt_price_marks';
 
 // ---------------------------------------------------------------------------------------------
+// Pairs
+// ---------------------------------------------------------------------------------------------
+// Most pairs are compared with the Bank Rate for their `currency`. A pair with `peg` instead (THBK)
+// is compared with that fixed rate, and a pair can set its own alert `thresholds`.
+
+// The pair's pools: the current one, plus the original one if there is one.
+export const pairPoolIds = p => [p.poolId, p.fallbackId].filter(Boolean);
+
+// Currencies that need Bank Rates.
+export const bankCurrencies = pairs => [...new Set(pairs.filter(p => p.currency).map(p => p.currency))];
+
+export function pairThresholds(p, defaults) {
+  return { ...defaults, ...(p.thresholds || {}) };
+}
+
+// The rate a pair is compared with: { rate, date } (date is null for a peg), or null if not known.
+// `byCurrency`: { USD: { rate, date } } for live rates, or { USD: [{ rate, date }, ...] } with `ms` to
+// pick the rate in effect at that time.
+export function referenceRate(p, byCurrency, ms) {
+  if (p.peg) return { rate: p.peg, date: null };
+  const v = (byCurrency || {})[p.currency];
+  if (!v) return null;
+  return Array.isArray(v) ? bankRateAt(v, ms) : v;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Marks
 // ---------------------------------------------------------------------------------------------
 
@@ -86,7 +112,7 @@ async function graphQuery(env, query, subgraphId) {
 
 // Token order, decimals and creation time for every pool (current and original).
 async function poolMeta(env, pairs, subgraphId) {
-  const ids = pairs.flatMap(p => [p.poolId, p.fallbackId]);
+  const ids = pairs.flatMap(pairPoolIds);
   const data = await graphQuery(env, `{
     _meta { block { timestamp } }
     pools(where: { id_in: ${JSON.stringify(ids)} }) {
@@ -132,13 +158,16 @@ export async function pricesAtMarks(env, marks, pairs, subgraphId, meta) {
   const { pools } = meta;
   const pick = (p, mark) => {
     const current = pools[p.poolId];
+    if (!p.fallbackId) return [p.poolId, null];
     return current && mark >= current.createdAt ? [p.poolId, p.fallbackId] : [p.fallbackId, p.poolId];
   };
+  // A pool can't have traded before it was created, so there's nothing to look up.
+  const existed = (id, mark) => !!id && !!pools[id] && mark >= pools[id].createdAt;
 
   const first = [];
   marks.forEach(mark => pairs.forEach(p => {
     const [primary] = pick(p, mark);
-    if (pools[primary]) first.push({ key: `${mark}|${p.symbol}`, poolId: primary, mark });
+    if (existed(primary, mark)) first.push({ key: `${mark}|${p.symbol}`, poolId: primary, mark });
   }));
   const found = await lastSwapsBefore(env, first, subgraphId);
 
@@ -147,7 +176,7 @@ export async function pricesAtMarks(env, marks, pairs, subgraphId, meta) {
   marks.forEach(mark => pairs.forEach(p => {
     const key = `${mark}|${p.symbol}`;
     const [, secondary] = pick(p, mark);
-    if (!found[key] && pools[secondary]) second.push({ key: key + '|2', poolId: secondary, mark });
+    if (!found[key] && existed(secondary, mark)) second.push({ key: key + '|2', poolId: secondary, mark });
   }));
   const found2 = second.length ? await lastSwapsBefore(env, second, subgraphId) : {};
 
@@ -199,6 +228,15 @@ async function supabaseSelectAll(env, query, table = TABLE) {
     rows.push(...page);
     if (page.length < pageSize) return rows;
   }
+}
+
+// { symbol: Set(mark ms) } for every stored row in the range.
+async function storedMarksBySymbol(env, fromMs, toMs) {
+  const rows = await supabaseSelectAll(env,
+    `select=mark_at,symbol&mark_at=gte.${new Date(fromMs).toISOString()}&mark_at=lte.${new Date(toMs).toISOString()}&order=mark_at`);
+  const out = {};
+  rows.forEach(r => { (out[r.symbol] = out[r.symbol] || new Set()).add(Date.parse(r.mark_at)); });
+  return out;
 }
 
 async function storedMarks(env, fromMs, toMs, symbol) {
@@ -264,7 +302,7 @@ async function bankCoverage(env, currency) {
 
 // Fetches Bank Rates for [startKey, endKey] (in 31-day requests) and stores them.
 async function fetchAndStoreBankRates(env, ctxShared, startKey, endKey) {
-  const currencies = [...new Set(ctxShared.pairs.map(p => p.currency))];
+  const currencies = bankCurrencies(ctxShared.pairs);
   const rows = [];
   const failed = [];
   for (let start = Date.parse(startKey); start <= Date.parse(endKey); start += BANK_CHUNK_DAYS * DAY_MS) {
@@ -312,7 +350,7 @@ async function ensureBankRates(env, ctxShared, fromMs, now, { refreshRecent = fa
 async function bankRatesAtMark(env, ctxShared, mark) {
   const stored = await storedBankRates(env, ictDateKey(mark - BANK_LOOKBACK_DAYS * DAY_MS), ictDateKey(mark));
   const out = {};
-  [...new Set(ctxShared.pairs.map(p => p.currency))].forEach(c => {
+  bankCurrencies(ctxShared.pairs).forEach(c => {
     const r = bankRateAt(stored[c] || [], mark);
     if (r) out[c] = r;
   });
@@ -336,18 +374,28 @@ export function bankCoverageLooksShort(first, fromMs) {
 
 // Fills up to BACKFILL_MARKS_PER_RUN missing marks (newest first) between `fromMs` and
 // `untilMs`. Returns how many marks are still missing afterwards.
+// Each pair is checked on its own, so a pair added later (THBK) gets its history filled in too.
 export async function backfill(env, ctxShared, { fromMs, untilMs, meta }) {
   const { pairs, subgraphId } = ctxShared;
-  const have = await storedMarks(env, fromMs, untilMs, pairs[0].symbol);
-  const missing = marksBetween(fromMs, untilMs).filter(m => !have.has(m));
-  if (!missing.length) return 0;
-  const batch = missing.slice(-BACKFILL_MARKS_PER_RUN);
+  const have = await storedMarksBySymbol(env, fromMs, untilMs);
+  const all = marksBetween(fromMs, untilMs);
+  const missingFor = pairs.map(p => ({ pair: p, marks: all.filter(m => !(have[p.symbol] || new Set()).has(m)) }))
+    .filter(x => x.marks.length);
+  if (!missingFor.length) return 0;
   const m = meta || await poolMeta(env, pairs, subgraphId);
-  // Only marks the subgraph has fully indexed.
-  const ready = batch.filter(mark => mark <= m.indexedTo);
-  const rows = await pricesAtMarks(env, ready, pairs, subgraphId, m);
-  await upsertRows(env, rows, 'backfill');
-  return missing.length - ready.length;
+  let left = 0;
+  let budget = BACKFILL_MARKS_PER_RUN;
+  for (const { pair, marks } of missingFor) {
+    // Only marks the subgraph has fully indexed, newest first, within this run's budget.
+    const ready = budget > 0 ? marks.filter(mark => mark <= m.indexedTo).slice(-budget) : [];
+    if (ready.length) {
+      const rows = await pricesAtMarks(env, ready, [pair], subgraphId, m);
+      await upsertRows(env, rows, 'backfill');
+      budget -= ready.length;
+    }
+    left += marks.length - ready.length;
+  }
+  return left;
 }
 
 // One backfill at a time per location; KV keeps parallel page visits from piling up.
@@ -416,7 +464,7 @@ export async function runScheduled(env, ctxShared, scheduledTime) {
       const bank = await bankRatesAtMark(env, ctxShared, mark);
       const today = ictDateKey(mark);
       const waitingForRate = expectsNewBankRate(mark) && !isRetry && env.RATES_CACHE
-        && [...new Set(pairs.map(p => p.currency))].some(c => !bank[c] || bank[c].date !== today);
+        && bankCurrencies(pairs).some(c => !bank[c] || bank[c].date !== today);
       if (waitingForRate) {
         // Today's rate isn't out yet: hold the alert for the retry run (about 15 minutes later).
         await env.RATES_CACHE.put(pendingKey, '1', { expirationTtl: 2 * 3600 });
@@ -444,13 +492,16 @@ export function formatIct(ms) {
 }
 
 // One line per pair, e.g. "THBT / USDC: Uniswap: 33.21, Bank Rate: 33.01, Deviation: +0.61%".
-// `items` = [{ symbol, price, bankRate, deviation }]; missing values show as "n/a".
+// `items` = [{ symbol, price, bankRate, deviation, peg }]; missing values show as "n/a".
+// A pegged pair (`peg: true`) shows its fixed rate as "Peg" with 4 decimals, e.g.
+// "THBT / THBK: Uniswap: 1.0062, Peg: 1.0000, Deviation: +0.62%".
 // An optional `note` is added in brackets, e.g. "(now over 2%)".
-export function formatAlertLine({ symbol, price, bankRate, deviation, note }) {
-  const num = v => (v === null || v === undefined || !isFinite(v) ? 'n/a' : Number(v).toFixed(2));
+export function formatAlertLine({ symbol, price, bankRate, deviation, note, peg }) {
+  const digits = peg ? 4 : 2;
+  const num = v => (v === null || v === undefined || !isFinite(v) ? 'n/a' : Number(v).toFixed(digits));
   const dev = deviation === null || deviation === undefined || !isFinite(deviation)
     ? 'n/a' : `${deviation > 0 ? '+' : ''}${deviation.toFixed(2)}%`;
-  return `THBT / ${symbol}: Uniswap: ${num(price)}, Bank Rate: ${num(bankRate)}, Deviation: ${dev}${note ? ` (${note})` : ''}`;
+  return `THBT / ${symbol}: Uniswap: ${num(price)}, ${peg ? 'Peg' : 'Bank Rate'}: ${num(bankRate)}, Deviation: ${dev}${note ? ` (${note})` : ''}`;
 }
 
 // Google Chat: *bold* title and <url|label> link.
@@ -522,15 +573,17 @@ export function dashboardUrlFrom(env) {
 
 // `bank`: the Bank Rate in effect at the mark per currency (same rule as the Deviation history page).
 async function sendCaptureAlert(env, mark, rows, bank, ctxShared) {
-  const currencyBySymbol = Object.fromEntries(ctxShared.pairs.map(p => [p.symbol, p.currency]));
-  const items = rows.map(r => {
-    const b = bank[currencyBySymbol[r.symbol]];
+  const pairBySymbol = Object.fromEntries(ctxShared.pairs.map(p => [p.symbol, p]));
+  const items = rows.filter(r => pairBySymbol[r.symbol]).map(r => {
+    const p = pairBySymbol[r.symbol];
+    const b = referenceRate(p, bank);
     const price = r.thbt_per_token === null || r.thbt_per_token === undefined ? null : Number(r.thbt_per_token);
     return {
       symbol: r.symbol,
       price,
       bankRate: b ? b.rate : null,
       deviation: b && price !== null ? ctxShared.deviationPct(price, b.rate) : null,
+      peg: !!p.peg,
     };
   });
   const dates = Object.values(bank).map(b => b.date).sort();
@@ -583,9 +636,11 @@ export async function handleHistory(env, ctx, ctxShared, url, now = Date.now()) 
     .filter(r => isMark(Date.parse(r.mark_at)));
 
   const expected = marksBetween(fromMs, toMs);
-  const got = new Set(rows.filter(r => r.symbol === pairs[0].symbol).map(r => Date.parse(r.mark_at)));
+  const got = {};
+  rows.forEach(r => { (got[r.symbol] = got[r.symbol] || new Set()).add(Date.parse(r.mark_at)); });
   const settledBefore = now - LAZY_BACKFILL_MIN_AGE_MS;
-  const missing = expected.filter(m => !got.has(m) && m <= settledBefore);
+  // A mark counts as missing if any pair doesn't have it yet.
+  const missing = expected.filter(m => m <= settledBefore && pairs.some(p => !(got[p.symbol] || new Set()).has(m)));
 
   // Bank Rates for the range (plus a lookback for the first marks).
   const bank = await storedBankRates(env, ictDateKey(fromMs - BANK_LOOKBACK_DAYS * DAY_MS), ictDateKey(toMs));
@@ -606,14 +661,14 @@ export async function handleHistory(env, ctx, ctxShared, url, now = Date.now()) 
     if (ctx && ctx.waitUntil) ctx.waitUntil(job);
   }
 
-  const currencyBySymbol = Object.fromEntries(pairs.map(p => [p.symbol, p.currency]));
+  const pairBySymbol = Object.fromEntries(pairs.map(p => [p.symbol, p]));
   const series = {};
   pairs.forEach(p => { series[p.symbol] = []; });
   rows.forEach(r => {
     if (!series[r.symbol]) return;
     const t = Date.parse(r.mark_at);
     const price = r.thbt_per_token === null ? null : Number(r.thbt_per_token);
-    const b = bankRateAt(bank[currencyBySymbol[r.symbol]] || [], t);
+    const b = referenceRate(pairBySymbol[r.symbol], bank, t);
     series[r.symbol].push({
       t,
       price,
@@ -632,7 +687,10 @@ export async function handleHistory(env, ctx, ctxShared, url, now = Date.now()) 
       missingMarks: missing.length,
       backfilling,
       thresholds: ctxShared.thresholds,
-      pairs: pairs.map(p => ({ symbol: p.symbol, currency: p.currency })),
+      pairs: pairs.map(p => ({
+        symbol: p.symbol, currency: p.currency || null, peg: p.peg || null,
+        thresholds: pairThresholds(p, ctxShared.thresholds),
+      })),
       series,
     },
   };
