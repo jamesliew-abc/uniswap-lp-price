@@ -24,7 +24,7 @@
 //             ALLOWED_EMAIL_DOMAIN (access mode, optional) e.g. "yourcompany.com"
 //   KV:       RATES_CACHE (optional but recommended), shares the cache across Cloudflare locations
 
-import { handleHistory, runScheduled, sendAlert, alertChannels, formatIct } from './history.js';
+import { handleHistory, runScheduled, sendAlert, alertChannels, formatIct, pairPoolIds, bankCurrencies, pairThresholds, referenceRate } from './history.js';
 import { runDeviationCheck } from './deviation-alerts.js';
 import { computeRebalance } from './rebalance.js';
 
@@ -36,6 +36,8 @@ const BOT_ENDPOINT = 'https://gateway.api.bot.or.th/Stat-ExchangeRate/v2/DAILY_A
 
 const DEVIATION_RED = 4;     // percent
 const DEVIATION_YELLOW = 2;  // percent
+// Default for every pair; a pair can set its own `thresholds` (see THBK in PAIRS).
+const DEFAULT_THRESHOLDS = { yellow: DEVIATION_YELLOW, red: DEVIATION_RED, margin: 0.2 };
 
 const POOL_TTL_MS = 3 * 60 * 1000;          // pool prices: refetch at most every 3 minutes
 const TRADES_PER_POOL = 10;                 // "Recent trades" table, per pool; fetched in the same request
@@ -53,8 +55,12 @@ const PAIRS = [
   { symbol: 'EURC', currency: 'EUR', poolId: '0xec1379158e435022021b830b9b0c46b6cdf6bedc397ffa0bd7e18877714ddc0e', fallbackId: '0x68e22c98bb81fe3c9a34679bd2133b9808ba4486ccdcf48dcf011764aecaaa17' },
   { symbol: 'XSGD', currency: 'SGD', poolId: '0x0a4e35fbc70a9fec2bbe3bd1b0025f7989c46aef327bef7e09ae91d23359f1a3', fallbackId: '0xc1266073b10b0b3451ea052881a4be44d99c1d917db8088994babb3f0ce153f1' },
   { symbol: 'AUDD', currency: 'AUD', poolId: '0x16a3361fb09a61ae5a06979db6d3cbaf793721ac92757915018c7d66bbb24bf1', fallbackId: '0x5d0ebfd517e26be6d24e79ab244e31398ee822c190ea88eb3d517be33be8cc25' },
+  // THBK (Thai Baht KUB) should trade 1:1 with THBT, so it's compared with a fixed peg instead of a Bank
+  // Rate, and alerts at a tighter 0.5% (1% for the second step; back within 0.45% counts as recovered).
+  { symbol: 'THBK', peg: 1, poolId: '0xaae993ea992d49ffe9c0b574e49e98ad924bb6c038a7083db09e6cf82303434e', fallbackId: null,
+    thresholds: { yellow: 0.5, red: 1, margin: 0.05 } },
 ];
-const BOT_CURRENCIES = [...new Set(PAIRS.map(p => p.currency))];
+const BOT_CURRENCIES = bankCurrencies(PAIRS);
 
 // ---------------------------------------------------------------------------------------------
 // Entry point
@@ -139,7 +145,7 @@ function historyContext(env, ctx) {
     subgraphId: SUBGRAPH_ID,
     deviationPct,
     classify,
-    thresholds: { yellow: DEVIATION_YELLOW, red: DEVIATION_RED },
+    thresholds: DEFAULT_THRESHOLDS,
     getBotRates: () => getBotRates(env, ctx),
     getLiveRates: () => getRates(env, ctx),
     fetchBankRange: (currency, startKey, endKey) => fetchBankRange(env, currency, startKey, endKey),
@@ -404,7 +410,7 @@ function once(key, fn) {
 // ---------------------------------------------------------------------------------------------
 async function fetchPools(env) {
   if (!env.GRAPH_API_KEY) throw new Error('GRAPH_API_KEY secret is not set on the Worker');
-  const ids = PAIRS.flatMap(p => [p.poolId, p.fallbackId]);
+  const ids = PAIRS.flatMap(pairPoolIds);
   // Latest swaps per pool: the newest gives "Last swap", all of them fill the "Recent trades" table.
   // Same request as the prices, so the trades table costs no extra Graph queries.
   const swapQueries = ids.map((id, i) =>
@@ -577,11 +583,11 @@ export function deviationPct(poolRate, bankRate) {
   return (poolRate - bankRate) / bankRate * 100;
 }
 
-export function classify(dev) {
+export function classify(dev, th = DEFAULT_THRESHOLDS) {
   if (dev === null || dev === undefined) return 'none';
   const abs = Math.abs(dev);
-  if (abs > DEVIATION_RED) return 'crit';
-  if (abs > DEVIATION_YELLOW) return 'warn';
+  if (abs > th.red) return 'crit';
+  if (abs > th.yellow) return 'warn';
   return 'ok';
 }
 
@@ -624,7 +630,7 @@ async function sendManualAlert(env, ctx, viewer) {
     throw err;
   }
   const sentAt = Date.now();
-  const items = data.rows.map(r => ({ symbol: r.symbol, price: r.poolRate, bankRate: r.bankRate, deviation: r.deviation }));
+  const items = data.rows.map(r => ({ symbol: r.symbol, price: r.poolRate, bankRate: r.bankRate, deviation: r.deviation, peg: !!r.peg }));
   const who = viewer ? ` by ${viewer}` : '';
   const result = await sendAlert(env, `THBT prices: sent from the dashboard${who} at ${formatIct(sentAt)}`, items, '', 'Open the dashboard');
   if (!result.sent.length) {
@@ -696,21 +702,26 @@ async function getRates(env, ctx, { fresh = false, freshFloorMs = 0 } = {}) {
   const wallets = { bots: parseWallets(env.ARB_BOT_WALLETS), operators: parseWallets(env.OPERATOR_WALLETS) };
 
   const rows = PAIRS.map(p => {
-    const id = pools.pools[p.poolId] ? p.poolId : p.fallbackId;
+    const id = pools.pools[p.poolId] || !p.fallbackId ? p.poolId : p.fallbackId;
     const pool = pools.pools[id];
     const poolRate = pool ? thbtPerToken(pool) : null;
-    const b = bot && bot.rates[p.currency];
+    // Reference: the latest Bank Rate for the pair's currency, or the fixed peg (THBK).
+    const b = referenceRate(p, bot ? bot.rates : {});
     const dev = deviationPct(poolRate, b ? b.rate : NaN);
+    const th = pairThresholds(p, DEFAULT_THRESHOLDS);
     if (!pool) warnings.push(`No pool data returned for THBT / ${p.symbol}.`);
     return {
       symbol: p.symbol,
-      currency: p.currency,
+      currency: p.currency || null,
+      peg: p.peg || null,
       poolId: id,
       poolRate: isFinite(poolRate) ? poolRate : null,
+      noLiquidity: !!pool && String(pool.liquidity) === '0',
       bankRate: b ? b.rate : null,
       bankDate: b ? b.date : null,
       deviation: dev,
-      state: classify(dev),
+      thresholds: th,
+      state: classify(dev, th),
       rebalance: pool && b ? computeRebalance(pool, pool.ticks || [], b.rate) : null,
       lastSwap: pools.lastSwap[id] || null,
       trades: shapeTrades((pools.trades || {})[id], pool, wallets),
@@ -720,7 +731,7 @@ async function getRates(env, ctx, { fresh = false, freshFloorMs = 0 } = {}) {
   return {
     rows,
     warnings,
-    thresholds: { yellow: DEVIATION_YELLOW, red: DEVIATION_RED },
+    thresholds: DEFAULT_THRESHOLDS,
     poolsFetchedAt: pools.fetchedAt,
     bankFetchedAt: bot ? bot.fetchedAt : null,
     servedAt: now,

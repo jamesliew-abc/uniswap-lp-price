@@ -219,6 +219,20 @@ How it's worked out (`src/rebalance.js`):
 - It's an estimate for one swap made now: trades by others first, or a pool hook (flagged in the tooltip), would change the real amount.
 - It was checked against an independent swap simulation: swapping the computed amount lands exactly on the target price.
 
+## Pegged pairs (THBT / THBK)
+
+THBK (Thai Baht KUB) should trade 1:1 with THBT, so its pool is compared with a fixed **peg of 1.0000** instead of a Bank Rate. It's set in `PAIRS` in `src/worker.js`:
+
+```js
+{ symbol: 'THBK', peg: 1, poolId: '0xaae9…434e', fallbackId: null, thresholds: { yellow: 0.5, red: 1, margin: 0.05 } }
+```
+
+- `peg` replaces `currency`: no Bank Rate is fetched for it, and the Live rates, history pages and alerts label the reference as "Peg".
+- `thresholds` overrides the default 2% / 4% (and the 0.2 pp recovery margin) for that pair only, everywhere: row colours, status pills, the dashed lines on Deviation history, and alerts.
+- `fallbackId: null` means the pair has only one pool.
+- While the pool has no liquidity at its current price, Live rates shows "no liquidity in range" under the rate and in the Rebalance column.
+- Price history for a new pair is backfilled from its first swap; marks before the pool existed are stored as empty. Adding another pair also needs its symbol added to the `thbt_price_marks.symbol` check in Supabase (see `supabase/migrations/20261218070000_allow_thbk_price_marks.sql`).
+
 ## Recent trades (Live rates)
 
 Under the rates table, **Recent trades** shows the 10 latest swaps in each pair's current pool, one tab per pool: time (ICT, links to the transaction on BaseScan), Buy/Sell, THBT and token amounts, the price the trade got (THBT per 1 token) and the wallet that signed the transaction.
@@ -293,6 +307,7 @@ Besides the 6-hourly captures, the Worker checks the live deviation of every pai
 - Several pairs changing in the same check are combined into one message.
 - If every channel fails, nothing is recorded and the alert is retried at the next check.
 - Each pair's last status is kept in the `RATES_CACHE` KV namespace, so the check needs that binding (it's already set up).
+- **THBT / THBK** has its own, tighter thresholds: alerts at **0.5%** (now over 0.5%), **1%** for the second step, and "back within 0.5%" once it's below **0.45%** (0.05 pp margin). It's compared with a fixed 1:1 peg, so its lines read `THBT / THBK: Uniswap: 1.0062, Peg: 1.0000, Deviation: +0.62% (now over 0.5%)`.
 - **Pause it** with `DEVIATION_ALERTS = "off"` in `wrangler.toml`. The thresholds are the same `DEVIATION_YELLOW` / `DEVIATION_RED` the dashboard uses.
 - **Usage:** about 100 subgraph queries a day (one per check), well within The Graph's free allowance. It uses one of Cloudflare's cron trigger slots; the free plan allows 5 per account across all your Workers, and this Worker now uses 3.
 
